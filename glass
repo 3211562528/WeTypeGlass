@@ -1,0 +1,313 @@
+#!/usr/bin/python3 -I
+"""Build from a verified local installation. Never download or distribute WeType."""
+
+import argparse
+import plistlib
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+base = Path(__file__).resolve().parent / "src"
+sys.path.insert(0, str(base))
+sys.dont_write_bytecode = True
+from transaction import (
+    LIVE,
+    LIBRARY,
+    LIB,
+    original_hash,
+    original,
+    verify,
+    check_stage,
+    require,
+    run,
+    ent,
+    slot,
+    owned,
+    transaction,
+    idle,
+)
+
+
+def identity():
+    ids = re.findall(
+        r'\b([0-9A-F]{40}) "(?:Apple Development|Developer ID Application):',
+        run("security", "find-identity", "-v", "-p", "codesigning"),
+    )
+    preferred = os.environ.get("WETYPE_IDENTITY", "").upper()
+    if preferred:
+        require(preferred in ids, "WETYPE_IDENTITY 必须是本机有效的签名身份指纹")
+        return preferred
+    require(
+        ids,
+        "未找到 Apple Development 或 Developer ID Application 签名身份。请先在 Xcode 中创建开发证书。",
+    )
+    require(
+        len(ids) == 1, "存在多个签名身份。请用 WETYPE_IDENTITY 指定证书的 SHA-1 指纹。"
+    )
+    return ids[0]
+
+
+def build(backup, stage):
+    original(backup)
+    certificate = identity()
+    print("正在本机构建和签名…", flush=True)
+    run("ditto", backup, stage)
+    original(stage)
+    contents = stage / "Contents"
+    main = contents / "MacOS/WeType"
+    fw = contents / "Frameworks"
+    dylib = fw / LIB
+    run(
+        "clang",
+        "-arch",
+        "arm64",
+        "-mmacosx-version-min=26.0",
+        "-dynamiclib",
+        "-O2",
+        "-fobjc-arc",
+        "-framework",
+        "AppKit",
+        "-framework",
+        "QuartzCore",
+        "-install_name",
+        "@rpath/" + LIB,
+        base / "CandidateGlass.m",
+        "-o",
+        dylib,
+    )
+    thin = stage.parent / "thin"
+    run("lipo", main, "-thin", "arm64", "-output", thin)
+    run("/usr/bin/python3", base / "add-dependency.py", thin)
+    # 697 arm64 CandidateItemView.selectedBgView sets the radius before layout.
+    # Pin only the argument to setCornerRadius: so the first frame matches the glass.
+    data = bytearray(thin.read_bytes())
+    offset = 0x5B8F38
+    before = bytes.fromhex(
+        "e88f01b0 00fd44fd 0110631e 0008611e 00c0641e 688c01b0 013d44f9 bcc9a094"
+    )
+    require(data[offset : offset + len(before)] == before, "选中底板绘制版本不匹配")
+    data[offset + 16 : offset + 20] = bytes.fromhex("00 50 65 1e")  # fmov d0, #13.0
+    # updateViewsLayout reapplies the same setting when items are recycled.
+    layout = bytes.fromhex(
+        "e0fe44fd 0110631e 0008611e 00c0641e 688c0190 013d44f9 e00313aa"
+    )
+    require(data[0x5B9700:0x5B971C] == layout, "选中底板布局版本不匹配")
+    data[0x5B970C:0x5B9710] = bytes.fromhex("00 50 65 1e")
+    thin.write_bytes(data)
+    thin.replace(main)
+    main.chmod(0o755)
+    # Only the main process and its linked libraries need the local team.
+    for p in [
+        dylib,
+        fw / "Sparkle.framework",
+        fw / "libswift_Concurrency.dylib",
+        fw / "wcwss.framework",
+        fw / "flurry.framework",
+        fw / "WXP2PTransferDyn.framework",
+        stage,
+    ]:
+        args = [
+            "codesign",
+            "-f",
+            "-s",
+            certificate,
+            "--options",
+            "runtime",
+            "--timestamp=none",
+        ]
+        if p == stage:
+            perms = stage.parent / "main.plist"
+            perms.write_bytes(plistlib.dumps(ent(backup)))
+            args += ["--entitlements", perms]
+        run(*args, p)
+        run("codesign", "--verify", "--strict", "--deep", "--all-architectures", p)
+
+    return check_stage(stage, backup)
+
+
+def rehearse(src):
+    src = src.absolute()
+    original(src)
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        target = folder / "WeType.app"
+        run("ditto", src, target)
+        (folder / "build").mkdir()
+        stage = folder / "build/WeType.app"
+        checksum = build(target, stage)
+        transaction(target, folder, "apply", stage, checksum, lambda: None)
+        require(check_stage(target, src) == checksum, "安装演练失败")
+        transaction(target, folder, "restore", None, checksum, lambda: None)
+        original(target)
+        print("演练通过：临时副本已完成签名、应用和恢复。未替换或启动输入法。")
+
+
+def deploy(action, src, checksum):
+    marker = LIBRARY / (".WeTypeGlass-ready-" + os.urandom(12).hex())
+    code = (base / "transaction.py").read_text() + "\nadmin()"
+    command = "cd / && " + shlex.join(
+        ["/usr/bin/python3", "-I", "-c", code, action, str(src), checksum, marker.name]
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        tis = Path(tmp) / "tis"
+        run(
+            "clang",
+            "-fobjc-arc",
+            "-framework",
+            "Carbon",
+            "-framework",
+            "Foundation",
+            base / "InputSource.m",
+            "-o",
+            tis,
+        )
+        active = next(
+            line[2:] for line in run(tis).splitlines() if line.startswith("* ")
+        )
+        wet = "com.tencent.inputmethod.wetype.pinyin"
+        abc = "com.apple.keylayout.ABC"
+        if active.startswith("com.tencent.inputmethod.wetype"):
+            layouts = [
+                x.strip("* ")
+                for x in run(tis).splitlines()
+                if "com.apple.keylayout." in x
+            ]
+            require(layouts, "请先在系统设置中添加 ABC 键盘布局")
+            abc = abc if abc in layouts else layouts[0]
+            wet = active
+            run(tis, abc)
+        try:
+            time.sleep(0.35)
+            require("* " + wet not in run(tis), "切换系统输入源失败")
+            paths = {
+                str(LIVE / "Contents/MacOS/WeType"),
+                str(
+                    LIVE
+                    / "Contents/PlugIns/WeTypeFinderSync.appex/Contents/MacOS/WeTypeFinderSync"
+                ),
+            }
+            print("正在请求 macOS 管理员授权", flush=True)
+            proc = subprocess.Popen(
+                [
+                    "osascript",
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "do shell script (item 1 of argv) with administrator privileges",
+                    "-e",
+                    "end run",
+                    command,
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            while proc.poll() is None:
+                if marker.exists() and not idle() and "* " + wet in run(tis):
+                    run(tis, abc)
+                    time.sleep(0.25)
+                if marker.exists() and not idle() and "* " + wet not in run(tis):
+                    for line in run("ps", "-axo", "uid=,pid=,comm=").splitlines():
+                        parts = line.split(None, 2)
+                        if (
+                            len(parts) == 3
+                            and int(parts[0]) == os.getuid()
+                            and parts[2] in paths
+                        ):
+                            try:
+                                os.kill(int(parts[1]), signal.SIGTERM)
+                            except ProcessLookupError:
+                                pass
+                time.sleep(0.18)
+            result = proc.communicate()[0]
+            require(proc.returncode == 0, "授权或交换失败，请检查上方信息")
+            print(result)
+            require(
+                verify(LIVE) == (checksum if action == "apply" else original_hash),
+                "安装后校验未通过",
+            )
+        finally:
+            if active == wet:
+                run(tis, wet)
+                time.sleep(0.6)
+                if (
+                    subprocess.run(
+                        ["pgrep", "-x", "WeType"], stdout=subprocess.DEVNULL
+                    ).returncode
+                    == 1
+                ):
+                    run("open", "-g", LIVE)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="WeTypeGlass · 微信输入法 3.0.3 (697) 普通候选窗"
+    )
+    parser.add_argument(
+        "action",
+        choices=["check", "apply", "restore", "rehearse"],
+        default="check",
+        nargs="?",
+    )
+    parser.add_argument("--source", type=Path, help="仅供演练使用的腾讯原版 WeType.app")
+    args = parser.parse_args()
+    require(not args.source or args.action == "rehearse", "仅演练支持指定来源")
+    require(os.geteuid() != 0, "请以普通用户运行，交换前会单独请求管理员授权")
+    require(
+        sys.platform == "darwin" and platform.machine() == "arm64",
+        "需要 Apple Silicon Mac 和原生 arm64 终端",
+    )
+    if args.action != "restore":
+        require(
+            int(platform.mac_ver()[0].split(".")[0]) >= 26, "需要 macOS 26 或更新版本"
+        )
+        require(
+            int(run("xcrun", "--sdk", "macosx", "--show-sdk-version").split(".")[0])
+            >= 26,
+            "请安装 macOS 26 或更新的 SDK",
+        )
+    if args.action == "rehearse":
+        return rehearse(args.source or LIVE)
+    checksum = verify(LIVE)
+    stock = checksum == original_hash
+    if stock:
+        original(LIVE)
+        print("已验证腾讯原版 3.0.3 (697)")
+    else:
+        require(
+            owned(slot(LIBRARY, checksum))
+            and (LIVE / "Contents/Frameworks" / LIB).is_file(),
+            "当前包没有匹配的安装记录。请先使用原工具恢复腾讯原版。未修改任何文件。",
+        )
+        print("已安装 WeTypeGlass，存在受保护的恢复目录")
+    if args.action == "check":
+        if stock:
+            identity()
+            print("已找到签名身份，可运行 apply")
+        return
+    if args.action == "restore":
+        if stock:
+            return
+        deploy("restore", "-", checksum)
+        print("已恢复腾讯原版")
+    elif stock:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "WeType.app"
+            checksum = build(LIVE, stage)
+            deploy("apply", stage, checksum)
+        print("已应用。请在文本框输入 nihao 验证候选窗。")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"{error.cmd[0]} 失败，退出码 {error.returncode}")
+    except (OSError, ValueError, StopIteration) as error:
+        sys.exit(f"环境或文件检查失败：{error or '无法识别当前输入源'}")

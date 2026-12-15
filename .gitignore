@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+.ruff_cache/
+*.app/
+*.dylib
+*.p12
+*.pem
+*.mobileprovision
+*.zip
+*.log
+build/
